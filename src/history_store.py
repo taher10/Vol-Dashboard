@@ -302,6 +302,11 @@ class HistoryStore:
             "lookback_low": float(lo),
             "lookback_high": float(hi),
             "n_observations": len(series),
+            # Where the sample starts. n alone can't say whether 54
+            # observations means "54 of 54 days" or "54 of 104" -- the
+            # dashboard turns this into a weekdays-spanned denominator
+            # (dashboard/data_trust.weekdays_spanned).
+            "first_observation": str(series.iloc[0]["snapshot_date"]),
         }
 
     def trailing_zscore(

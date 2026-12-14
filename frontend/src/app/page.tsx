@@ -122,8 +122,14 @@ export default function OverviewPage() {
                   // n is shown because iv_rank() returns a percentile off as
                   // few as 2 stored dates -- without the sample size a rank
                   // from a handful of observations reads exactly like one
-                  // from a full year. See the Data Trust page.
-                  sub={`Percentile ${fmtNum(ivRank.iv_percentile, 0)} · IV ${fmtNum(ivRank.current_iv, 1)} · n=${ivRank.n_observations}`}
+                  // from a full year. And n is shown against the weekdays the
+                  // sample spans, because "n=54" read as a full sample while
+                  // it covered 54 of 104 weekdays. See the Data Trust page.
+                  sub={`Percentile ${fmtNum(ivRank.iv_percentile, 0)} · IV ${fmtNum(ivRank.current_iv, 1)} · ${
+                    ivRank.weekdays_spanned
+                      ? `n=${ivRank.n_observations} of ${ivRank.weekdays_spanned} weekdays`
+                      : `n=${ivRank.n_observations}`
+                  }`}
                 />
               )}
             </>

@@ -165,6 +165,10 @@ export interface IVRank {
   lookback_low: number;
   lookback_high: number;
   n_observations: number;
+  /** ISO date of the oldest observation in the sample. */
+  first_observation?: string;
+  /** Weekdays from first_observation through the latest completed session. */
+  weekdays_spanned?: number | null;
 }
 
 export interface ZScore {

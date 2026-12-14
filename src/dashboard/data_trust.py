@@ -45,6 +45,24 @@ def trading_days(start: date, end: date) -> list[date]:
     return days
 
 
+def weekdays_spanned(first: date, now: datetime | None = None) -> int:
+    """Weekdays from `first` through the latest completed session, inclusive.
+
+    The denominator for a history-derived figure's n. IV Rank reported n=54,
+    honestly -- but over a window that had spanned 104 weekdays, because
+    collection had been dead for weeks at a time. "54" and "54 of 104" are
+    different claims about how much to trust the rank, and only the second
+    says it.
+
+    Counts through the latest completed session, not the last observation:
+    a stale tail is exactly the gap this exists to show. Weekdays, not
+    sessions -- holidays count as days with nothing collected, the same
+    deliberate overstatement as the rest of this module. Returns 0 when
+    `first` is after the latest session.
+    """
+    return len(trading_days(first, latest_completed_session(now)))
+
+
 def _largest_missing_run(calendar: list[date], covered: set[date]) -> int:
     """Longest run of consecutive expected trading days with no data."""
     longest = current = 0

@@ -27,6 +27,8 @@ class IVRankOut(BaseModel):
     lookback_low: float
     lookback_high: float
     n_observations: int
+    first_observation: str | None = None
+    weekdays_spanned: int | None = None
 
 
 class ZScoreOut(BaseModel):

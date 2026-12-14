@@ -1311,7 +1311,12 @@ def iv_rank(
     symbol = symbol.upper()
     if symbol not in SYMBOL_REGISTRY:
         raise HTTPException(status_code=404, detail=f"Unknown symbol '{symbol}'.")
-    return _history_store.iv_rank(symbol, target_dte=target_dte, lookback_days=lookback_days)
+    result = _history_store.iv_rank(symbol, target_dte=target_dte, lookback_days=lookback_days)
+    if result is not None:
+        result["weekdays_spanned"] = data_trust_report.weekdays_spanned(
+            date.fromisoformat(result["first_observation"])
+        )
+    return result
 
 
 @router.get("/history/{symbol}/zscore")
