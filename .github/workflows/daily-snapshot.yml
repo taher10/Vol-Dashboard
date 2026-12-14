@@ -153,7 +153,23 @@ jobs:
       # to a file rather than $GITHUB_ENV because it is per-partition rather
       # than a single number; if this step does not complete the file is
       # absent and the publish refuses outright rather than guessing.
+      # GH_TOKEN is not optional here. chain_release._request only sends an
+      # Authorization header when GITHUB_TOKEN or GH_TOKEN is in the
+      # environment, and without one the release listing is an anonymous
+      # GitHub API call. Anonymous calls are limited to 60 an hour **per IP**,
+      # and Actions runners share a pool of egress IPs with every other job
+      # on the platform, so the budget is routinely spent by strangers. The
+      # call then returns 403 and sync() refuses -- correctly, since it
+      # cannot tell "rate limited" from "no release" and will not guess --
+      # which takes the whole run down before a single chain is collected.
+      #
+      # That is what happened on 2026-11-25, 11-26 and 11-27: this step
+      # failed, `Run daily snapshot` was skipped, and three sessions were
+      # lost. The publish step has carried github.token since it was
+      # written; this one was simply missed.
       - name: Fetch the chain store
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           python -m src.chain_release sync --newest 2
