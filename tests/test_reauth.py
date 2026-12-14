@@ -13,6 +13,7 @@ The browser flow itself isn't exercised: it requires a real Schwab login and
 rotates a live credential.
 """
 
+import base64
 import json
 from datetime import UTC, datetime, timedelta
 
@@ -20,6 +21,7 @@ import pytest
 
 from src import reauth as reauth_module
 from src.reauth import TOKEN_LIFETIME_DAYS, _is_loopback, _token_created_at, reauth
+from src.token_age import TOKEN_LIFETIME
 
 
 def _write_token(path, created_at: datetime) -> None:
@@ -142,3 +144,101 @@ class TestSkipsLoginWhenTokenStillValid:
 
         assert reauth(local_only=True) == 1  # login attempted, then fails
         assert self.pushed == []
+
+    def test_inside_the_warning_window_logs_in_rather_than_reuploads(self):
+        """token_age warns at 72h and tells you to run reauth. If reauth then
+        re-uploaded the same token, the warning would fire again tomorrow and
+        the recommended command could never make it stop."""
+        created = datetime.now(UTC) - TOKEN_LIFETIME + timedelta(hours=48)
+        _write_token(self.token_path, created)
+
+        assert reauth() == 1  # no_browser: it went for a login
+        assert self.pushed == []
+
+    def test_just_outside_the_warning_window_still_uploads(self):
+        created = datetime.now(UTC) - TOKEN_LIFETIME + timedelta(hours=80)
+        _write_token(self.token_path, created)
+
+        assert reauth() == 0
+        assert len(self.pushed) == 1
+
+
+class TestPushToSecret:
+    """Where the token goes once it's good. GitHub CLI first, PAT second --
+    the PAT is the credential that expired on 2026-11-19."""
+
+    @pytest.fixture(autouse=True)
+    def _wire(self, tmp_path, monkeypatch):
+        self.token_path = tmp_path / "token.json"
+        self.created = datetime.now(UTC)
+        _write_token(self.token_path, self.created)
+        monkeypatch.setenv("GITHUB_REPOSITORY", "owner/repo")
+        monkeypatch.delenv("SECRETS_PAT", raising=False)
+
+        self.gh_calls = []
+        self.gh_result = 0
+
+        class _Done:
+            def __init__(inner, rc):
+                inner.returncode, inner.stdout, inner.stderr = rc, "", "gh: HTTP 403" if rc else ""
+
+        def fake_run(argv, **kwargs):
+            self.gh_calls.append((argv, kwargs.get("input")))
+            return _Done(self.gh_result)
+
+        monkeypatch.setattr(reauth_module.subprocess, "run", fake_run)
+        self.pat_calls = []
+        monkeypatch.setattr(
+            reauth_module, "sync_token_to_secret",
+            lambda path: (self.pat_calls.append(path), True)[1],
+        )
+
+    def _gh(self, monkeypatch, ready):
+        monkeypatch.setattr(reauth_module, "_gh_ready", lambda: ready)
+
+    def test_uses_gh_when_logged_in(self, monkeypatch):
+        self._gh(monkeypatch, True)
+        assert reauth_module._push_to_secret(self.token_path, self.created) == 0
+        (argv, stdin), = self.gh_calls
+        assert argv == ["gh", "secret", "set", "SCHWAB_TOKEN_B64", "--repo", "owner/repo"]
+        assert self.pat_calls == []
+
+    def test_token_goes_over_stdin_never_argv(self, monkeypatch):
+        self._gh(monkeypatch, True)
+        reauth_module._push_to_secret(self.token_path, self.created)
+        (argv, stdin), = self.gh_calls
+        expected = base64.b64encode(self.token_path.read_bytes()).decode()
+        assert stdin == expected
+        assert "\n" not in stdin  # the trailing newline that broke the secret before
+        assert all(expected not in part and "refresh_token" not in part for part in argv)
+
+    def test_falls_back_to_the_pat_when_gh_fails(self, monkeypatch):
+        self._gh(monkeypatch, True)
+        self.gh_result = 1
+        monkeypatch.setenv("SECRETS_PAT", "github_pat_test")
+        assert reauth_module._push_to_secret(self.token_path, self.created) == 0
+        assert self.pat_calls == [self.token_path]
+
+    def test_uses_the_pat_when_gh_is_not_logged_in(self, monkeypatch):
+        self._gh(monkeypatch, False)
+        monkeypatch.setenv("SECRETS_PAT", "github_pat_test")
+        assert reauth_module._push_to_secret(self.token_path, self.created) == 0
+        assert self.gh_calls == []
+        assert self.pat_calls == [self.token_path]
+
+    def test_neither_route_is_a_failure_with_instructions(self, monkeypatch, capsys):
+        self._gh(monkeypatch, False)
+        assert reauth_module._push_to_secret(self.token_path, self.created) == 1
+        out = capsys.readouterr().out
+        assert "was NOT updated" in out
+        assert "gh auth login" in out
+
+    def test_an_expired_pat_is_reported_not_raised(self, monkeypatch, capsys):
+        self._gh(monkeypatch, False)
+        monkeypatch.setenv("SECRETS_PAT", "github_pat_dead")
+
+        def expired(path):
+            raise RuntimeError("401 Unauthorized")
+        monkeypatch.setattr(reauth_module, "sync_token_to_secret", expired)
+        assert reauth_module._push_to_secret(self.token_path, self.created) == 1
+        assert "401 means the PAT expired" in capsys.readouterr().out

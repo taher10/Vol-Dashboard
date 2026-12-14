@@ -14,11 +14,13 @@ the token and forces a fresh login flow rather than a refresh. The
 (schwab/auth.py), which is precisely how a token that is refreshed
 successfully every single day still dies on day 7.
 
-src/token_sync.py solves a real but *different* problem -- the runner's disk
-is ephemeral, so without it the rotated token is thrown away and the next run
-starts from a token Schwab already invalidated. It cannot move the 7-day
-wall, and this project spent a week treating each scheduled death as a fresh
-incident because the distinction wasn't drawn.
+src/token_sync.py does something different: it copies whatever token the
+runner refreshed back into the secret, because the runner's disk is
+ephemeral. It cannot move the 7-day wall, and this project spent a week
+treating each scheduled death as a fresh incident because that distinction
+wasn't drawn. (It was also believed that skipping the sync would leave CI
+on an invalidated token. Collection kept working for days in November with
+every sync failing, so that is not what kills the pipeline -- the wall is.)
 
 So the browser step is unavoidable. What was avoidable is everything that
 used to surround it: run the flow, find token.json, base64 it, strip the
@@ -43,6 +45,15 @@ Two flows, picked automatically from the configured callback URL:
 Changing the Schwab app's callback URL to https://127.0.0.1:8182 upgrades
 this to the zero-paste flow with no change here.
 
+Writing the secret goes through the GitHub CLI when `gh` is logged in, and
+falls back to SECRETS_PAT only if it isn't. A PAT is a second credential
+with its own expiry -- this repo's lapsed on 2026-11-19 -- so `gh auth login`
+once is what takes it out of the weekly path.
+
+src/token_age.py warns 72 hours before the token ends. Inside that window
+this always does a fresh login rather than re-uploading, so following the
+warning is always what clears it.
+
 Usage:
     python -m src.reauth              # re-auth, then update the GitHub secret
     python -m src.reauth --local-only # re-auth only, leave the secret alone
@@ -51,10 +62,11 @@ Usage:
 from __future__ import annotations
 
 import argparse
-import json
+import base64
+import shutil
 import subprocess
 import sys
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -65,11 +77,12 @@ if str(_PROJECT_ROOT) not in sys.path:
 import schwab
 
 from src.auth import SchwabAuth
+from src.token_age import TOKEN_LIFETIME, WARN_WITHIN, TokenAgeError, created_at_from_bytes
 from src.token_sync import SECRET_NAME, repo_from_git_remote, sync_token_to_secret
 
 # Schwab invalidates the refresh token 7 days after the browser authorisation.
 # Reported here so the next re-auth is a calendar entry rather than a surprise.
-TOKEN_LIFETIME_DAYS = 7
+TOKEN_LIFETIME_DAYS = TOKEN_LIFETIME.days
 
 
 def _is_loopback(callback_url: str) -> bool:
@@ -80,10 +93,9 @@ def _is_loopback(callback_url: str) -> bool:
 
 def _token_created_at(token_path: Path) -> datetime | None:
     try:
-        stamp = json.loads(token_path.read_bytes()).get("creation_timestamp")
-    except (OSError, json.JSONDecodeError):
+        return created_at_from_bytes(token_path.read_bytes())
+    except (OSError, TokenAgeError):
         return None
-    return datetime.fromtimestamp(stamp, UTC) if stamp else None
 
 
 def reauth(local_only: bool = False, force: bool = False) -> int:
@@ -98,9 +110,16 @@ def reauth(local_only: bool = False, force: bool = False) -> int:
     # week, but the upload never happened, so every workflow kept failing on
     # the Sep 10 token while a working one sat on disk. Logging in again to
     # fix an upload problem is wasted effort, so check before asking.
+    #
+    # But only while the token has more than WARN_WITHIN left -- the same
+    # threshold at which src/token_age.py starts telling you to run this
+    # command. Below it, re-uploading would just push the same dying token,
+    # the alert would fire again tomorrow, and running the command it
+    # recommends would never make it stop. Inside the warning window the
+    # answer is always a fresh login, which buys a full week.
     if before is not None and not force and not local_only:
-        remaining = (before + timedelta(days=TOKEN_LIFETIME_DAYS)) - datetime.now(UTC)
-        if remaining > timedelta(hours=12):
+        remaining = (before + TOKEN_LIFETIME) - datetime.now(UTC)
+        if remaining > WARN_WITHIN:
             print(
                 f"Your token is still valid -- created {before:%Y-%m-%d %H:%M UTC}, "
                 f"{remaining.days}d {remaining.seconds // 3600}h left.\n"
@@ -166,48 +185,97 @@ def reauth(local_only: bool = False, force: bool = False) -> int:
     return _push_to_secret(token_path, after)
 
 
+def _gh_ready() -> bool:
+    """True when the GitHub CLI is installed and logged in on this machine."""
+    if not shutil.which("gh"):
+        return False
+    try:
+        return subprocess.run(
+            ["gh", "auth", "status"], capture_output=True, text=True, timeout=30,
+        ).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def _push_with_gh(token_b64: str, repo: str) -> tuple[bool, str]:
+    """`gh secret set`, with the value on stdin.
+
+    Never on argv: a command line is visible to every process on the
+    machine for as long as it runs, and lands in shell history if anyone
+    copies it. `gh secret set NAME` with no --body reads the value from
+    stdin, which is neither.
+    """
+    try:
+        result = subprocess.run(
+            ["gh", "secret", "set", SECRET_NAME, "--repo", repo],
+            input=token_b64, capture_output=True, text=True, timeout=60,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return False, f"{type(exc).__name__}: {exc}"
+    if result.returncode != 0:
+        return False, (result.stderr or result.stdout).strip() or f"exit {result.returncode}"
+    return True, ""
+
+
 def _push_to_secret(token_path: Path, created_at: datetime) -> int:
     """Upload token_path's current bytes to SCHWAB_TOKEN_B64.
 
     Always reads the file rather than taking the token in memory, so the
     secret holds exactly what is on disk -- the ordering trap this module's
     docstring describes cannot occur.
+
+    Tries the GitHub CLI first and SECRETS_PAT second. The order is the
+    point. A PAT is a second credential with its own expiry date, and on
+    2026-11-19 this repo's expired: from then on every attempt to write
+    SCHWAB_TOKEN_B64 failed. Pushing through `gh` uses your own GitHub
+    login instead, which does not lapse on a schedule, so the weekly
+    re-auth stops depending on a credential that can quietly die
+    alongside the one it is renewing.
     """
     import os
 
-    expires = created_at + timedelta(days=TOKEN_LIFETIME_DAYS)
+    expires = created_at + TOKEN_LIFETIME
+    repo = os.environ.get("GITHUB_REPOSITORY") or repo_from_git_remote()
+    if not repo:
+        print(f"ERROR: {SECRET_NAME} was not updated -- can't tell which GitHub repo this is.")
+        return 1
+    os.environ.setdefault("GITHUB_REPOSITORY", repo)
 
-    if not os.environ.get("GITHUB_REPOSITORY"):
-        if repo := repo_from_git_remote():
-            os.environ["GITHUB_REPOSITORY"] = repo
+    pushed_by = None
+    gh_error = None
+    if _gh_ready():
+        token_b64 = base64.b64encode(token_path.read_bytes()).decode("ascii")
+        ok, gh_error = _push_with_gh(token_b64, repo)
+        if ok:
+            pushed_by = "the GitHub CLI"
 
-    if not os.environ.get("SECRETS_PAT"):
+    if pushed_by is None and os.environ.get("SECRETS_PAT"):
+        try:
+            if sync_token_to_secret(token_path):
+                pushed_by = "SECRETS_PAT"
+        except Exception as exc:  # noqa: BLE001
+            print(f"SECRETS_PAT could not write {SECRET_NAME}: {type(exc).__name__}: {exc}")
+            print("(A 401 means the PAT expired; a 403 means it lost 'Secrets: write'.)\n")
+
+    if pushed_by is None:
+        if gh_error:
+            print(f"The GitHub CLI could not write {SECRET_NAME}: {gh_error}\n")
         print(
-            f"{SECRET_NAME} was NOT updated: SECRETS_PAT isn't set locally.\n\n"
-            "Add it to .env once (.env is gitignored) and this becomes fully automatic:\n\n"
-            "    SECRETS_PAT=ghp_yourtokenhere\n\n"
-            "It needs Actions 'Secrets: write' on this repo -- the same permission the\n"
-            "SECRETS_PAT repo secret already has, so you can reuse that PAT if you still\n"
-            "have it, or make a new one.\n\n"
-            f"Until then the daily collection keeps failing, because {SECRET_NAME} still\n"
-            "holds the old token even though this machine has a good one."
+            f"{SECRET_NAME} was NOT updated, so GitHub Actions still has the old token and\n"
+            "daily collection will keep failing. This machine's token.json is good; it just\n"
+            "has to reach GitHub. Either, once:\n\n"
+            "    gh auth login          # then re-run: python -m src.reauth\n\n"
+            "or put a PAT with Actions 'Secrets: write' on this repo in .env (gitignored):\n\n"
+            "    SECRETS_PAT=github_pat_...\n\n"
+            "The CLI is the better choice: a PAT expires on its own schedule, and this\n"
+            "repo's did on 2026-11-19."
         )
         return 1
 
-    try:
-        synced = sync_token_to_secret(token_path)
-    except Exception as exc:  # noqa: BLE001
-        print(f"ERROR: pushing {SECRET_NAME} failed: {type(exc).__name__}: {exc}")
-        print("GitHub Actions still has the old token. Fix the PAT and re-run.")
-        return 1
-
-    if not synced:
-        print(f"ERROR: {SECRET_NAME} was not updated (no repo configured?).")
-        return 1
-
-    print(f"{SECRET_NAME} updated -- GitHub Actions will use this token.")
+    print(f"{SECRET_NAME} updated via {pushed_by} -- GitHub Actions will use this token.")
     print(f"Valid until {expires:%Y-%m-%d %H:%M UTC}.")
-    print(f"\nDone. Next re-auth due {expires:%a %d %b}.")
+    print(f"\nDone. Next re-auth due by {(expires - WARN_WITHIN):%a %d %b}; "
+          "you'll be warned from then on.")
     return 0
 
 
