@@ -5,13 +5,19 @@ description: How to build features, fix bugs, verify changes, run the tests, and
 
 # Vol Dashboard development
 
-This skill exists because this project keeps re-learning the same lessons. Credential problems have broken the daily pipeline five separate times, and a "close enough" financial calculation has silently misstated real risk three times. Each was fixed, then forgotten, then hit again. The point of this skill isn't a style guide — it's a place for those lessons to actually stick, so the next session starts from where the last one ended instead of from zero.
+This skill exists because this project keeps re-learning the same lessons. Credential problems have broken the daily pipeline six separate times, and a "close enough" financial calculation has silently misstated real risk three times. Each was fixed, then forgotten, then hit again. The point of this skill isn't a style guide — it's a place for those lessons to actually stick, so the next session starts from where the last one ended instead of from zero.
 
 The cost of not having this is concrete and unrecoverable: the pipeline died for twelve consecutive runs in 2026 and nobody noticed for a fortnight. Schwab serves current chains only, so there is no backfill — 2026-08-28 to 09-11 is a permanent hole in every history-derived number this dashboard computes.
 
 **If you take one thing from this skill: check `references/known-issues.md` before debugging anything that looks weird, and add to it before you finish.** Most "new" problems in this repo aren't new.
 
 **A note on keeping this file honest.** Every "closing the loop" pass so far folded findings into the reference files and left this one untouched, so it drifted behind them and ended up asserting something that had become false (that the token was always the cause). Reference files are where detail belongs, but when a finding contradicts something stated *here*, fix it here too.
+
+## The Schwab token is a weekly chore, not a bug
+
+Schwab kills the token **7 days after the browser login**, and nothing extends it: refreshing doesn't, `token_sync.py` doesn't, running daily doesn't. Verified from schwab-py's docs and source on 2026-12-15 — an earlier belief that the token "rotates and stays alive forever" was wrong, and it framed every expiry as a mystery to diagnose. Coverage since launch is 54 of 101 sessions, and most of the holes are this.
+
+So someone must run `python -m src.reauth` at least weekly. It does the login and writes the GitHub secret in one step. `token-age.yml` warns 72 hours ahead and opens an assigned issue that closes itself once the token is renewed. If the warning came and wasn't acted on, the fix is the command, not an investigation.
 
 ## Before writing any new code: look for a shape to reuse
 
@@ -53,8 +59,8 @@ Full detail in `references/git-workflow.md`. The two things most likely to bite 
 
 An earlier version of this file said the Schwab token "has been the cause every single time." That was wrong, and believing it wasted real time. Three genuinely different causes have now produced an identical-looking symptom (the pipeline is dead, the data is stale):
 
-- Failure at `Run daily snapshot` with `invalid_grant` — expired refresh token.
-- Failure at `Restore token.json from secret` — the secret itself is unusable, and unlike an expired token this **cannot self-heal**, because `token_sync` only runs after a successful fetch.
+- Failure at `Run daily snapshot` with `invalid_grant` — the 7-day wall (see the section above). Run `python -m src.reauth`; there is nothing else to fix.
+- Failure at `Restore token.json from secret` — the secret itself is unusable (empty, bad base64, not JSON). Also needs `python -m src.reauth`, which writes the secret from the file it just created. Neither failure heals on its own.
 - Failure at `Run daily snapshot` where *every* symbol reports the same **non-auth** error — dependency drift, not a token problem at all. Nothing is pinned, so CI resolves fresh versions each run while local environments don't.
 
 The failing step can even change partway through one outage: a recoverable expired token became an unrecoverable bad secret mid-way through the 2026-08-28 outage. So re-check the step rather than trusting last week's diagnosis.
@@ -67,12 +73,15 @@ Four scheduled workflows, and the distinction between them matters — conflatin
 
 | Workflow | Answers | Blind to |
 |---|---|---|
+| `token-age.yml` (13:17 UTC, **daily incl. weekends**) | when does the token die? warns at 72h | whether Schwab accepts it today |
 | `preflight-auth.yml` (15:00 UTC) | will tonight's run authenticate? | anything after auth |
 | `daily-snapshot.yml` (21:30 UTC) | collects the data | — |
 | `pipeline-heartbeat.yml` (22:15 UTC) | did the workflow *run*? | whether it **succeeded** |
 | `data-validation.yml` (22:45 UTC) | did data actually *land*, and is it sound? | — |
 
 The heartbeat's blind spot is the important one: during 2026-08-28 to 09-11 a run existed every weekday and failed every weekday, so the heartbeat passed for twelve consecutive days while nothing was collected. "It ran" was never the same as "it worked."
+
+**The times in that table are when runs are *scheduled*, not when they happen.** GitHub delays scheduled workflows under load, and here they ran 4–8 hours late through November 2026: "15:00 UTC" preflight actually fired at 21:13–23:39, after the close, so it was never the mid-session early warning it was designed to be. Don't build a check whose value depends on its cron time; `token-age.yml` warns 72 hours out precisely so lateness can't matter. Read real times from the `created_at` of runs, not from the YAML.
 
 ## Tests
 

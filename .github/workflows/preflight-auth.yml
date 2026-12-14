@@ -12,12 +12,24 @@ name: Preflight auth check
 #
 # Cost is about one API call against a 768-call daily budget.
 #
-# The token_sync step below is NOT optional. Schwab rotates the refresh token
-# on every use and this runner's disk is ephemeral, so authenticating here
-# and not pushing the rotated token back would leave SCHWAB_TOKEN_B64 holding
-# a token Schwab has already invalidated -- and the evening run would then
-# fail with invalid_grant, caused by the check meant to protect it. If you
-# ever remove that step, remove this whole workflow instead.
+# The token_sync step below is NOT optional. If you ever remove that step,
+# remove this whole workflow instead.
+#
+# The reason first given for that was that Schwab rotates the refresh token
+# on every use, so authenticating here without pushing the result back would
+# leave SCHWAB_TOKEN_B64 holding an invalidated token. Evidence since then
+# cuts against it: SECRETS_PAT expired on 2026-11-19, every sync failed from
+# then on, and this check and the evening collection both still passed for
+# days on a secret frozen at 11-18. The rule stays because that is a few
+# days of evidence, not a proof, and the cost of keeping the step is nil.
+#
+# What this check cannot do is keep the token alive. Schwab ends it 7 days
+# after the browser login whatever happens here -- see src/token_age.py and
+# token-age.yml, which warn 72 hours ahead.
+#
+# Also note the cron below is a request, not a promise: through November 2026
+# GitHub ran it 6-8 hours late (21:13-23:39 UTC), i.e. after the close, not
+# mid-session.
 
 on:
   schedule:

@@ -72,20 +72,29 @@ python -m src.charts             # generate static PNG charts into charts/
   SCHWAB_CALLBACK_URL
   SCHWAB_TOKEN_B64
   ```
-  `SCHWAB_TOKEN_B64` is `base64 -i token.json | tr -d '\n'` run locally after a one-time `python -m src.job --first-time` — see `write_token_from_base64` above.
+  `SCHWAB_TOKEN_B64` is written for you by `python -m src.reauth` (below) -- don't hand-encode it.
 
-  **Keeping the token alive without re-authenticating every week.** Schwab's refresh token is only valid ~7 days and rotates on every use (a new refresh token invalidates the previous one). Since each scheduled run starts from a fresh, ephemeral GitHub Actions runner, whatever schwab-py refreshes `token.json` to *during* a run is normally lost the moment that run ends — the next day's run goes back to `SCHWAB_TOKEN_B64`'s original bytes, and once Schwab's rotation invalidates that frozen token, every run fails with `invalid_grant` until someone manually redoes the OAuth flow and re-uploads the secret.
+  **The token has to be renewed every week -- there is no way around this.** Schwab ends the refresh token 7 days after the *browser login*, and nothing extends it: schwab-py stores that moment as `creation_timestamp`, documents that it "does not change when the token is updated", and its own `easy_client` gives up at 6.5 days. An earlier version of this README promised that `src/token_sync.py` would keep the token alive indefinitely. It can't, and believing it cost this project most of its missing sessions (54 of 101 collected by 2026-12-11).
 
-  `src/token_sync.py` closes that loop: after every run, it re-encrypts whatever `token.json` is currently on disk and pushes it back to `SCHWAB_TOKEN_B64` via the GitHub API, so the next run always starts from the freshest refresh token. As long as the workflow fires at least once within the 7-day window (it's scheduled daily), this should keep running indefinitely without manual re-auth. To enable it, add one more secret:
+  So once a week, on a machine with this repo:
+  ```bash
+  python -m src.reauth
+  ```
+  It runs the Schwab login, then writes the new token to `SCHWAB_TOKEN_B64` itself -- through the GitHub CLI if you've run `gh auth login` once (recommended: your own login doesn't expire), otherwise through a `SECRETS_PAT` in `.env`. Every past outage was a login completed without the upload, which is why the upload is no longer a separate step.
+
+  You'll be told when it's due: `.github/workflows/token-age.yml` reads the expiry out of the secret every day (weekends included, no Schwab call), warns 72 hours ahead, and opens an issue assigned to you that closes itself once the new token is in place.
+
+  `src/token_sync.py` still runs after each CI run, copying back whatever token the runner refreshed (its disk is ephemeral). That needs one more secret:
   ```
   SECRETS_PAT   # a GitHub PAT that can manage this repo's Actions secrets:
                 #   classic PAT -> 'repo' scope
                 #   fine-grained PAT -> this repo, 'Secrets' permission = Read and write
   ```
-  Without `SECRETS_PAT`, everything still works exactly as before (the sync step just no-ops) — you'll simply need to redo `python -m src.job --first-time` and re-upload `SCHWAB_TOKEN_B64` by hand whenever the refresh token eventually expires.
+  It is not what keeps collection running: with every sync failing from 2026-11-19, collection carried on for days regardless. Without it the step fails loudly; give the PAT no expiry, or expect to replace it.
 
-  **Failure notifications.** Set `NOTIFY_WEBHOOK_URL` (a Slack or Discord incoming-webhook URL) as a repo secret and:
+  **Failure notifications.** Set `NOTIFY_WEBHOOK_URL` as a repo secret: an ntfy topic such as `https://ntfy.sh/<a-long-random-name>` (push notifications to your phone through the free ntfy app -- the topic name is the only secret, so make it unguessable), or a Slack or Discord incoming-webhook URL. It was never set for this repo's first five months, so every alert below went nowhere. Then:
   - `src/daily_snapshot.py` posts a one-line alert there if any symbol *actually* fails (not the expected "no live quotes outside market hours" skip) — including a clear call-out when the failure is the refresh-token-expired case above.
+  - `.github/workflows/token-age.yml` posts there 72 hours before the Schwab token expires, and urgently in its last 24.
   - `.github/workflows/pipeline-heartbeat.yml` posts there if the scheduled `daily-snapshot.yml` run itself didn't fire at all (a known GitHub Actions cron reliability gap — see that workflow's comments).
 
   Both are no-ops if `NOTIFY_WEBHOOK_URL` isn't set — GitHub's own default failure-email notifications still apply either way.

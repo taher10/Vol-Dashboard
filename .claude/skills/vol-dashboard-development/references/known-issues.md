@@ -88,43 +88,47 @@ for j in json.load(sys.stdin)['jobs']:
 
 **Why it happens:** the step calls `write_token_from_base64()` (`src/auth.py:40`), which validates eagerly and raises `InvalidTokenSecretError` if the secret is empty, isn't valid base64, or doesn't decode to JSON. The most likely cause is the secret being set without `| tr -d '\n'` (a newline breaks the decode), or being cleared/never re-set.
 
-**The structural trap — why this one is worse than an expired token:** `src/token_sync.py` (the "Persist refreshed token back to `SCHWAB_TOKEN_B64`" step) is what normally keeps the refresh token alive forever, and it only runs *after* a successful snapshot. If the secret becomes unreadable, the snapshot never runs, so the sync never runs, so the secret is never repaired — a permanent deadlock that needs a human to break. That's the difference from the token-expiry issue below, which at least self-heals once re-seeded. Don't expect this one to fix itself while you look at something else.
+**The structural trap:** neither failure heals on its own. An unreadable secret stops the run at `Restore token.json from secret`, before anything could repair it. An expired token cannot be repaired by any step at all — see the next entry: `token_sync.py` was once believed to keep the token alive forever, and it does not. Both need a person, and the person needs the same single command below.
 
-**The fix (only the user can do this — it needs their browser and their repo settings):**
+**The fix (only the user can do this — it needs their browser):**
 
-1. Locally: `python -m src.job --first-time` (interactive Schwab login).
-2. `base64 -i token.json | tr -d '\n'` — **the `tr -d '\n'` is not optional**, a trailing newline is itself a likely cause of this failure.
-3. Paste into GitHub → Settings → Secrets and variables → Actions → `SCHWAB_TOKEN_B64` → Update.
-4. Manually re-run the workflow and confirm `Restore token.json from secret` passes, rather than waiting for the next cron and assuming.
+```bash
+python -m src.reauth
+```
 
-**Worth raising, not silently re-fixing:** the workflow has a `Notify on workflow-level failure` step that posts to `NOTIFY_WEBHOOK_URL` and ran (successfully) on all 12 failed runs. Either that secret isn't configured or the alerts aren't reaching anyone — because two weeks of total data loss went unnoticed. Fixing the alerting is worth more than fixing this instance of the token.
+It runs the Schwab login and writes the new token straight to `SCHWAB_TOKEN_B64` from the file it just created, so there is no hand-encoding and no `tr -d '\n'` to forget — the trailing newline that caused this failure cannot be introduced. Then run **Actions → Preflight auth check** once and confirm `Restore token.json from secret` passes, rather than waiting for the next cron and assuming.
+
+**Resolved question — where did the alerts go?** Nowhere. `NOTIFY_WEBHOOK_URL` was never configured, so every webhook step in every workflow exited 0 having sent nothing: a green check on a step whose only job was to raise the alarm. `daily-snapshot.yml` switched to opening an issue, which works with no secret — but issue #48 then collected 13 bot comments through the 2026-11 outage without being read. `token-age.yml` now alerts on both channels and *assigns* its issue to the owner, and it warns before the failure rather than after. Setting `NOTIFY_WEBHOOK_URL` to an ntfy topic is still the step that puts it on a phone.
 
 ---
 
-## Schwab OAuth refresh token expires after ~7 days of disuse
+## The Schwab token dies 7 days after the browser login — always, whatever else works
 
-**Recurred: 5 times.** (3 previously documented, plus two more confirmed from the workflow run history on 2026-09-12: **2026-08-14 → 08-20**, recovered 08-21, and **2026-08-28 → 09-09**, which then degraded into the secret-unusable failure above.)
+**Recurred: 6 times, and it will recur every week by design.** The sixth (2026-11-24 → still open on 12-15) cost 17 sessions with nothing broken except that nobody logged in.
 
-**This has now passed the "stop re-fixing it by hand" threshold this file set after recurrence 3.** The `token_sync.py` auto-refresh was supposed to end this permanently and demonstrably hasn't — the pipeline has failed in roughly alternating fortnights all year. The next fix should target *why nobody noticed for two weeks* (see the alerting note below) rather than re-seeding the token again, because a silent 12-run outage is the actual damage, not the token itself.
+**This entry used to be wrong, and the wrong version cost real time.** It said the refresh token "rotates on every use" and that `token_sync.py` would "keep it alive indefinitely" if CI ran at least once a week. Both claims were inference, never verified, and the second is false. Verified on 2026-12-15:
 
-**What it looks like:** the daily GitHub Actions snapshot workflow starts failing at the "Run daily snapshot" step (not the git-commit step), every single day, with no code changes to explain it. Locally, `python -m src.job` or any `/api/refresh` call fails with:
+- **schwab-py's documentation:** "Once seven days have passed since the token was originally created, you'll see failures… the seven day token age restriction is implemented by Schwab." (`schwab-py.readthedocs.io/en/latest/auth.html`, *Notes on Token Expiration*.)
+- **schwab-py's source** (`schwab/auth.py`, v1.5.1): `creation_timestamp` is the moment of the browser login, and its own docstring says it "does not change when the token is updated". `easy_client` gives up at `max_token_age=60*60*24*6.5`.
+- **This repo's local `token.json`:** created 2026-11-17 at the login, expired **2026-11-24 07:41 UTC** — the exact run on which collection died.
+
+So no amount of refreshing, syncing or daily running moves the wall. **A human must run the browser login at least every 7 days, forever.** Unattended collection on this API is not possible, and no fix can make it so.
+
+**And the rotation claim does not hold up either.** `SECRETS_PAT` expired on 2026-11-19, so from then on every `Persist refreshed token` step failed and `SCHWAB_TOKEN_B64` stayed frozen at its 11-18 contents. Collection still **succeeded** on 11-19, 11-20 and 11-21, as did preflight on 11-19 and 11-20 — each run refreshing from a secret that was never updated. So for at least three days, Schwab did *not* invalidate a refresh token after it had been used. `token_sync` is not what keeps CI alive. (Verified for that window, not proven for every case — which is why the persist steps are still in place; see `preflight-auth.yml`.)
+
+**What it looks like:** `Run daily snapshot` fails with `"error":"invalid_grant"` / "Refresh token is invalid, expired or revoked", about a week after the last `python -m src.reauth`, with no code change to explain it.
+
+**The fix:**
+
+```bash
+python -m src.reauth
 ```
-"error_description":"Refresh token is invalid, expired or revoked","error":"invalid_grant"
-```
 
-**Why it happens:** Schwab's refresh token has an absolute ~7-day lifespan and rotates on every use (each refresh invalidates the previous token). `src/token_sync.py` is supposed to keep this alive indefinitely by pushing the freshly-rotated token back to the `SCHWAB_TOKEN_B64` GitHub secret after every successful CI run — but this only works if BOTH halves of the fix actually get done. Every recurrence so far has been the same partial fix: the user reauthenticates locally (fixing `token.json` on their machine) but never updates the CI secret, so CI keeps reading the old dead token while local data collection works fine — which makes it easy to think the problem is solved when only half of it is.
+That one command does the browser login **and** writes the new token to `SCHWAB_TOKEN_B64`. It pushes through the GitHub CLI (your own login, which doesn't expire) and falls back to `SECRETS_PAT` only if `gh` isn't logged in. Never re-encode `token.json` by hand: every past recurrence was someone completing the login and skipping the upload. If the command says the secret was NOT updated, run `gh auth login` once and re-run it.
 
-**The fix — always both steps, never just the first:**
+**How you hear about it in time:** `token-age.yml` runs daily, weekends included. It reads the expiry out of the secret (no Schwab call), warns at **72 hours**, goes red at **24 hours**, and alerts in two places: `NOTIFY_WEBHOOK_URL` (an ntfy topic gives phone push; see `src/notify.py`) and an issue titled "Schwab token needs renewing", **assigned** to the repo owner. The issue closes itself once a fresh token is in the secret. `reauth` deliberately forces a fresh login whenever less than 72 hours remain, so following the alert always clears it — re-uploading the same token would leave it firing.
 
-1. Locally: `python -m src.job --first-time` (opens a Schwab login in the browser — this is the one part that needs interactive human auth, can't be automated).
-2. **Then, immediately, don't skip this:**
-   ```bash
-   base64 -i token.json | tr -d '\n'
-   ```
-   Copy the output → GitHub repo → Settings → Secrets and variables → Actions → `SCHWAB_TOKEN_B64` → Update → paste → Save.
-3. Verify by manually re-running the daily-snapshot workflow (or checking `curl -s "https://api.github.com/repos/taher10/Vol-Dashboard/actions/workflows/daily-snapshot.yml/runs?per_page=3"` for a fresh success) rather than just assuming it worked.
-
-If this recurs a 4th time, the real fix is probably to stop relying on manual completion of step 2 — e.g. a startup check in the daily workflow that fails loudly and immediately (not just eventually via `invalid_grant`) with a clear "you only did step 1 last time" message, or a scheduled reminder. Worth raising with the user rather than just fixing it silently again.
+**Don't** treat this as an incident to diagnose each time. It is a calendar item: renew when warned. The only things worth investigating are a warning that never came, or a renewal that didn't clear it.
 
 ---
 

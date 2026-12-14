@@ -24,7 +24,7 @@ Why those two routes and nothing else:
 
 | Route | If a stranger calls it |
 |---|---|
-| `POST /api/refresh` | Burns the ~449-call daily Schwab budget, holds the server for ~8.5 min, and **rotates the refresh token** -- which desynchronises `SCHWAB_TOKEN_B64` and stops the daily collection until someone re-authorises in a browser. |
+| `POST /api/refresh` | Burns the ~449-call daily Schwab budget, holds the server for ~8.5 min, and **spends the Schwab credential** the daily collection depends on, from a public box. (This row used to say it rotates the refresh token and desynchronises `SCHWAB_TOKEN_B64`; that mechanism has since been contradicted -- see known-issues.md -- but the credential still has no business being exercised from here.) |
 | `POST /api/chat` | Spends `ANTHROPIC_API_KEY` with no per-caller cap. |
 
 Everything else is a read against a frozen SQLite file.
