@@ -1,0 +1,165 @@
+name: Schwab token expiry check
+
+# Warns BEFORE the Schwab token dies, instead of after.
+#
+# Schwab invalidates the refresh token 7 days after the browser login, and
+# nothing extends it -- schwab-py's creation_timestamp "does not change when
+# the token is updated", so a token refreshed every day still dies on day 7.
+# The one fix is a human running `python -m src.reauth` once a week. This
+# workflow exists so that never depends on remembering.
+#
+# Every other check here learns the token is dead from a failed request,
+# which is after the fact. 2026-11-18 to 12-11 was lost that way: the token
+# expired around 11-24, nobody re-authed, and 17 sessions are gone for good.
+# But the expiry is knowable to the second from the day of the login, so
+# this reads it out of SCHWAB_TOKEN_B64 and warns 72 hours ahead.
+#
+# What it does NOT need, and why that matters
+# -------------------------------------------
+# It never calls Schwab. It only decodes the secret and reads one timestamp.
+# So unlike preflight-auth.yml it rotates nothing and needs no token_sync
+# step, no SECRETS_PAT, and no Schwab credentials -- none of the parts that
+# have broken before can break this. It prints the expiry time and nothing
+# else from the token (tests/test_token_age.py pins that; logs are public).
+#
+# Why daily, weekends included
+# ----------------------------
+# The collection workflows run Mon-Fri. A token dying Monday morning would be
+# invisible from Friday's run to Monday's, so this one runs every day. The
+# 72h warning also covers a weekend on its own.
+#
+# Why 13:17 UTC
+# -------------
+# Off the hour, because GitHub delays scheduled runs most at the top of the
+# hour -- this repo's crons have run 4-8 hours late. Even that late, it lands
+# the same day, which is all a 72-hour warning needs.
+#
+# Where the alert goes
+# --------------------
+# Two channels, because one of them has to work without any setup:
+#   1. NOTIFY_WEBHOOK_URL, if set -- an ntfy topic (phone push via the ntfy
+#      app), a Discord webhook, or Slack. See src/notify.py. It was never set
+#      before this workflow existed, so check it is.
+#   2. An issue ASSIGNED to the repo owner. Assignment notifies through
+#      GitHub's own channels with no secret involved. Issue #48 showed that
+#      bot comments on an issue are easy to miss, so this issue is edited in
+#      place while the warning is mild, commented on only when urgent, and
+#      closed automatically once a fresh token is in the secret -- an open
+#      issue always means "act", never "noise".
+
+on:
+  schedule:
+    - cron: "17 13 * * *"
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: token-age
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    env:
+      ISSUE_TITLE: Schwab token needs renewing
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+
+      # token_age is standard-library only; notify needs httpx. Nothing else
+      # is installed on purpose -- the fewer packages, the fewer ways for a
+      # dependency release to take down the check meant to catch outages.
+      - name: Install dependencies
+        run: pip install httpx
+
+      # Exits 1 only when the token is critical (<24h), expired, or can't be
+      # read, so the run goes red only when action is due today.
+      - name: Read the token's expiry
+        id: age
+        env:
+          SCHWAB_TOKEN_B64: ${{ secrets.SCHWAB_TOKEN_B64 }}
+        run: python -m src.token_age --b64-env SCHWAB_TOKEN_B64 --github-output "$GITHUB_OUTPUT"
+
+      # An empty status means the step above crashed before reporting -- that
+      # is treated as a problem, not as "ok".
+      - name: Push notification
+        if: always() && steps.age.outputs.status != 'ok'
+        env:
+          NOTIFY_WEBHOOK_URL: ${{ secrets.NOTIFY_WEBHOOK_URL }}
+          STATUS: ${{ steps.age.outputs.status }}
+          MESSAGE: ${{ steps.age.outputs.message }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          if [ -z "$MESSAGE" ]; then
+            MESSAGE="The Schwab token expiry check could not run. See $RUN_URL"
+          fi
+          URGENT=""
+          case "$STATUS" in critical|expired|error|"") URGENT="--urgent" ;; esac
+          if [ -z "$NOTIFY_WEBHOOK_URL" ]; then
+            echo "::warning::NOTIFY_WEBHOOK_URL is not set, so this warning reached no phone. The assigned issue is the only alert."
+          fi
+          python -m src.notify --title "Vol Dashboard" $URGENT "$MESSAGE"
+
+      - name: Open, update or close the renewal issue
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OWNER: ${{ github.repository_owner }}
+          STATUS: ${{ steps.age.outputs.status }}
+          MESSAGE: ${{ steps.age.outputs.message }}
+          EXPIRES: ${{ steps.age.outputs.expires_at }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          EXISTING=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open \
+            --search "\"$ISSUE_TITLE\" in:title" --json number --jq '.[0].number // empty')
+
+          if [ "$STATUS" = "ok" ]; then
+            if [ -n "$EXISTING" ]; then
+              gh issue close "$EXISTING" --repo "$GITHUB_REPOSITORY" \
+                --comment "Renewed. $MESSAGE"
+            fi
+            exit 0
+          fi
+
+          if [ -z "$MESSAGE" ]; then
+            MESSAGE="The token expiry check could not run -- treat the token as unknown."
+          fi
+          BODY=$(cat <<EOF
+          **$MESSAGE**
+
+          On a machine with this repo checked out:
+
+          \`\`\`bash
+          python -m src.reauth
+          \`\`\`
+
+          It opens the Schwab login, then writes the new token to
+          \`SCHWAB_TOKEN_B64\` itself. That second half has been skipped by hand
+          before, which is why it is no longer a manual step.
+
+          Schwab serves current option chains only, so every session the token
+          is dead for is lost permanently -- there is no backfill.
+
+          This issue closes itself the day after the secret holds a fresh token.
+
+          Last checked: $(date -u '+%Y-%m-%d %H:%M UTC') -- $RUN_URL
+          EOF
+          )
+
+          if [ -z "$EXISTING" ]; then
+            gh issue create --repo "$GITHUB_REPOSITORY" --title "$ISSUE_TITLE" \
+              --assignee "$OWNER" --body "$BODY"
+          else
+            gh issue edit "$EXISTING" --repo "$GITHUB_REPOSITORY" --body "$BODY"
+            case "$STATUS" in
+              critical|expired|error|"")
+                gh issue comment "$EXISTING" --repo "$GITHUB_REPOSITORY" --body "$MESSAGE" ;;
+            esac
+          fi
