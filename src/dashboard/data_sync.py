@@ -10,14 +10,17 @@ data_loader started reading database/schwab_database.db -- the file the
 daily workflow commits -- that stopped being the right operation, and
 became an actively harmful one:
 
-  * Schwab rotates the refresh token on every use. A successful local pull
-    therefore invalidates the copy in SCHWAB_TOKEN_B64 and stops the next
-    scheduled collection, so the button's *success* case broke the pipeline.
+  * It spent the one Schwab credential the scheduled collection depends on.
+    This bullet used to say Schwab rotates the refresh token on every use, so
+    a local pull invalidated SCHWAB_TOKEN_B64; collection kept working for
+    days in November 2026 on a secret that was never updated, which makes
+    that doubtful. The rest of this list is reason enough on its own.
   * Outside market hours Schwab returns -999 sentinels, job.py correctly
     declines to overwrite good data with them, and nothing is written -- so
     the button's failure case did nothing at all.
-  * The token on a developer's disk goes stale within a day anyway, because
-    CI has been rotating it since. The usual outcome was a raw OAuth error.
+  * The token on a developer's disk is usually stale anyway: Schwab ends it
+    7 days after the browser login, and nothing refreshes that. The usual
+    outcome was a raw OAuth error.
 
 What a user means by "refresh" now is "show me what the pipeline collected",
 and that arrives in two places, so this fetches both:

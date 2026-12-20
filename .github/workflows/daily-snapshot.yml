@@ -68,10 +68,13 @@ name: Daily vol snapshot
 #                       Actions secrets (classic 'repo' scope, or fine-grained
 #                       with 'Secrets: write'). Lets src/token_sync.py push
 #                       the freshly-refreshed token.json back to
-#                       SCHWAB_TOKEN_B64 after every run, so the daily cron
-#                       itself keeps the refresh token alive indefinitely --
-#                       no more manual re-auth every week.
-#   NOTIFY_WEBHOOK_URL  A Slack or Discord incoming-webhook URL. If a symbol
+#                       SCHWAB_TOKEN_B64 after every run. It does NOT remove
+#                       the weekly re-auth (this comment once said it did):
+#                       Schwab ends the token 7 days after the browser login
+#                       regardless. Run `python -m src.reauth` weekly;
+#                       token-age.yml warns 72 hours before it is due.
+#   NOTIFY_WEBHOOK_URL  An ntfy topic, or a Slack or Discord incoming-webhook
+#                       URL -- see src/notify.py. If a symbol
 #                       fails (not just the expected "no live quotes" skip),
 #                       src/notify.py posts a one-line alert there.
 

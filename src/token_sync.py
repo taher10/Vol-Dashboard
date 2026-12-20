@@ -6,27 +6,28 @@ secret after every scheduled run, so the *next* run starts from a live
 refresh token instead of the one frozen in the secret whenever it was first
 created.
 
-Why this exists
-----------------
-Schwab's refresh token is only valid ~7 days and schwab-py rotates it (a
-fresh refresh token comes back on every use, invalidating the previous one).
-The GitHub Actions runner's disk is ephemeral, so the token.json schwab-py
-refreshes in place during a run is discarded when the job finishes -- the
-next scheduled run started again from SCHWAB_TOKEN_B64's original bytes.
-Once Schwab's rotation invalidated that frozen refresh token (which it does,
-typically within a week), every subsequent run failed with `invalid_grant`
-until someone manually reran the OAuth browser flow and re-uploaded the
-secret by hand -- this is the "I cannot re-auth every day" problem.
+Why this exists -- and what it does NOT do
+------------------------------------------
+The runner's disk is ephemeral, so whatever token.json schwab-py refreshes
+during a run is discarded when the job ends. This writes it back to
+SCHWAB_TOKEN_B64 so the next run starts from the newest copy.
 
-This script closes that loop: after every scheduled run, it reads whatever
-token.json is on disk (possibly refreshed by schwab-py during that run) and
-pushes it back to the SCHWAB_TOKEN_B64 secret via the GitHub API. As long as
-the workflow runs at least once within Schwab's ~7-day refresh-token window
-(it runs daily), the refresh token should never go stale from disuse again.
-Manual re-auth is then only needed if Schwab revokes the grant outright
-(e.g. the registered app's API access is pulled) or the workflow doesn't run
-at all for more than ~7 days straight (see pipeline-heartbeat.yml, which
-already watches for exactly that).
+It does NOT keep the token alive. This docstring used to say it would --
+that Schwab "rotates" the refresh token on every use and that a daily push
+keeps it from ever going stale. That was inference, and it was wrong.
+Schwab ends the token 7 days after the *browser login*: schwab-py records
+that moment as `creation_timestamp`, documents that it "does not change when
+the token is updated", and its own easy_client gives up at 6.5 days. No
+amount of refreshing or syncing moves it. The weekly login is unavoidable;
+`python -m src.reauth` is the one command for it, and `token-age.yml` warns
+72 hours before it is due.
+
+Nor does skipping this sync appear to break CI within the week. SECRETS_PAT
+expired on 2026-11-19 and every sync failed from then on, yet collection
+kept succeeding on 11-19, 11-20 and 11-21 from a secret frozen at its 11-18
+contents. So Schwab did not invalidate a used refresh token over at least
+those three days. The step stays in place because that is three days of
+evidence, not a proof -- but its failure is not, by itself, why a run dies.
 
 GitHub secrets are write-only (there is no "read the current value" API),
 so this always re-encrypts and PUTs the current on-disk token rather than
@@ -106,12 +107,15 @@ class TokenSyncMisconfiguredError(Exception):
     """Raised when this is running in CI but can't do its job -- either
     SECRETS_PAT isn't configured, or the on-disk token is unusable.
 
-    Deliberately fatal rather than a warning: a silent no-op here is exactly
-    how the refresh token was allowed to expire five separate times. The sync
-    step reported success on every run while doing nothing at all, so the
-    only visible symptom was the pipeline dying about a week later for
-    apparently unrelated reasons. Failing the step makes the actual cause
-    obvious on the run that causes it, not seven days downstream."""
+    Deliberately fatal rather than a warning: a step that reports success
+    while doing nothing hides a broken credential until something else
+    trips over it.
+
+    This docstring once blamed exactly that silent no-op for the refresh
+    token expiring five separate times. It wasn't the cause: Schwab ends the
+    token 7 days after the browser login no matter what this step does (see
+    the module docstring). The pipeline died about a week after each login
+    because that is the token's lifetime, not because a sync was skipped."""
 
 
 def _encrypt_secret(public_key_b64: str, secret_value: str) -> str:
@@ -146,8 +150,8 @@ def sync_token_to_secret(token_path: Path | None = None) -> bool:
             raise TokenSyncMisconfiguredError(
                 "Running in GitHub Actions but SECRETS_PAT isn't configured, so the "
                 "refreshed token can't be written back to the SCHWAB_TOKEN_B64 secret. "
-                "Every run will keep working until Schwab rotates the refresh token out "
-                "(~7 days) and then the pipeline will fail with invalid_grant. Add a PAT "
+                "This does not extend the token's life -- Schwab ends it 7 days after the "
+                "browser login regardless (run `python -m src.reauth` weekly). Add a PAT "
                 "with Actions 'Secrets: write' permission as the SECRETS_PAT repo secret."
             )
         logger.info(

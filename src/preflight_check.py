@@ -18,17 +18,20 @@ So this authenticates and pulls one expiry for one symbol during market
 hours. If it fails there is time to fix it before the collection window;
 if it passes, the evening run is very likely to work.
 
-The token-rotation trap
------------------------
-Schwab rotates the refresh token on every use, and the GitHub runner's disk
-is ephemeral. So a workflow that authenticates and then throws the refreshed
-token away leaves SCHWAB_TOKEN_B64 holding a token Schwab has already
-invalidated -- the evening run would then fail with invalid_grant, caused by
-the very check meant to protect it. Any workflow calling this MUST also run
-`python -m src.token_sync` afterwards, exactly as daily-snapshot.yml does.
-That is not optional and it is why this module does not sync the token
-itself: keeping the sync as a visible, separate workflow step makes it much
-harder to drop when someone edits the YAML later.
+Why the workflow syncs the token afterwards
+-------------------------------------------
+Any workflow calling this also runs `python -m src.token_sync`, and keeps
+that as a separate visible step so it is hard to drop in a later edit.
+
+The reason given here used to be that Schwab rotates the refresh token on
+every use, so authenticating and discarding the result would leave the
+secret holding an invalidated token. The evidence since says otherwise:
+with every sync failing from 2026-11-19, this check and the evening
+collection both kept passing for days on a secret frozen at 11-18. The sync
+stays because three days is evidence, not proof -- but it is not what keeps
+the pipeline alive, and nothing is: the token ends 7 days after the browser
+login regardless. src/token_age.py warns before that; this check confirms
+Schwab still accepts the token today.
 
 Deliberately cheap: one expiry, few strikes -- about 1 API call against a
 768-call daily budget, versus the ~8.5 minutes a full run costs.
@@ -92,11 +95,10 @@ def preflight(symbol: str = "AAPL", strike_count: int = 6) -> int:
             _annotate(
                 "error",
                 f"Schwab rejected the refresh token on the first API call ({symbol}): invalid_grant. "
-                "The token in SCHWAB_TOKEN_B64 is well-formed but expired or revoked -- Schwab "
-                "refresh tokens last 7 days. Re-run the browser OAuth flow "
-                "(python -m src.job --first-time), confirm token.json's modified time actually "
-                "updates, then re-encode it into SCHWAB_TOKEN_B64. Re-encoding the OLD token.json "
-                "produces this exact error again.",
+                "Schwab ends the token 7 days after the browser login, and nothing extends it. "
+                "Run `python -m src.reauth` on a machine with this repo: it logs in and writes "
+                "SCHWAB_TOKEN_B64 itself. Re-encoding an OLD token.json by hand produces this "
+                "exact error again.",
             )
             return 1
         _annotate("error", f"Chain request failed for {symbol}: {type(exc).__name__}: {exc}")
